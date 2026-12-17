@@ -37,15 +37,25 @@ display = framebufferio.FramebufferDisplay(matrix, auto_refresh=True)
 W, H = 64, 32
 
 # === WI-FI ===
-print("Connecting to Wi-Fi...")
-try:
-    wifi.radio.connect(
-        os.getenv("CIRCUITPY_WIFI_SSID"),
-        os.getenv("CIRCUITPY_WIFI_PASSWORD"),
-    )
-except Exception:
-    print("Primary Wi-Fi failed, trying fallback...")
-    wifi.radio.connect("SpectrumSetup-15", "ablebeer785")
+# Credentials come only from settings.toml: this repo is public.
+def wifi_connect():
+    """Try the main network, then the optional fallback. True once connected."""
+    for ssid, password in (
+        (os.getenv("CIRCUITPY_WIFI_SSID"), os.getenv("CIRCUITPY_WIFI_PASSWORD")),
+        (os.getenv("WIFI_FALLBACK_SSID"), os.getenv("WIFI_FALLBACK_PASSWORD")),
+    ):
+        if not ssid:
+            continue
+        try:
+            print("Connecting to Wi-Fi:", ssid)
+            wifi.radio.connect(ssid, password or "", timeout=10)
+            return True
+        except Exception as e:
+            print("Wi-Fi failed:", ssid, e)
+    return False
+
+while not wifi_connect():  # the tracker needs the network, so keep trying
+    time.sleep(10)
 print("Connected! IP:", wifi.radio.ipv4_address)
 
 pool = socketpool.SocketPool(wifi.radio)
@@ -109,13 +119,7 @@ def fetch():
         print("Fetch error:", e)
         fail_count += 1
         if fail_count >= 3:
-            try:
-                wifi.radio.connect(
-                    os.getenv("CIRCUITPY_WIFI_SSID"),
-                    os.getenv("CIRCUITPY_WIFI_PASSWORD"),
-                )
-            except Exception:
-                pass
+            wifi_connect()
             fail_count = 0
         return False
 

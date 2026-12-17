@@ -1,6 +1,12 @@
 # MatrixPortal S3 — Multi-animation display with phone control via Wi-Fi
 # Space: 5-min cycle | Matrix Rain | Peru: for mi amor
 # Connect to http://<board-ip> from your phone to switch modes
+#
+# settings.toml on CIRCUITPY (never in git; see settings.toml.example):
+#   CIRCUITPY_WIFI_SSID / CIRCUITPY_WIFI_PASSWORD   main network
+#   WIFI_FALLBACK_SSID / WIFI_FALLBACK_PASSWORD     optional second network
+#   TZ_OFFSET = -5     standard-time hours from UTC (Eastern)
+#   TZ_US_DST = 1      apply US daylight saving time (0 = off)
 
 import time
 import random
@@ -14,8 +20,23 @@ import wifi
 import socketpool
 import os
 import digitalio
+import rtc
+import microcontroller
 from adafruit_display_text.label import Label
-from adafruit_httpserver import Server, Request, Response
+from adafruit_httpserver import Server, Request, Response, Redirect
+
+try:
+    import adafruit_ntp
+except ImportError:
+    adafruit_ntp = None
+    print("adafruit_ntp not installed: clock disabled")
+
+
+def ms():
+    """Integer milliseconds since boot. Don't time things with time.monotonic():
+    it's a float that loses precision after about an hour of uptime."""
+    return time.monotonic_ns() // 1_000_000
+
 
 # === DISPLAY SETUP ===
 displayio.release_displays()
@@ -34,24 +55,129 @@ display = framebufferio.FramebufferDisplay(matrix, auto_refresh=True)
 W, H = 64, 32
 
 # === WI-FI ===
-print("Connecting to Wi-Fi...")
-try:
-    wifi.radio.connect(
-        os.getenv("CIRCUITPY_WIFI_SSID"),
-        os.getenv("CIRCUITPY_WIFI_PASSWORD"),
-    )
-except Exception:
-    print("Primary Wi-Fi failed, trying fallback...")
-    wifi.radio.connect("SpectrumSetup-15", "ablebeer785")
-ip = str(wifi.radio.ipv4_address)
-print("Connected! IP:", ip)
+# Credentials come only from settings.toml: this repo is public.
+WIFI_NETWORKS = (
+    (os.getenv("CIRCUITPY_WIFI_SSID"), os.getenv("CIRCUITPY_WIFI_PASSWORD")),
+    (os.getenv("WIFI_FALLBACK_SSID"), os.getenv("WIFI_FALLBACK_PASSWORD")),
+)
+
+def current_ip():
+    addr = wifi.radio.ipv4_address
+    return str(addr) if addr else None
+
+def wifi_connect():
+    """Try each configured network in order. Returns True once connected."""
+    if current_ip():
+        return True
+    for ssid, password in WIFI_NETWORKS:
+        if not ssid:
+            continue
+        try:
+            print("Connecting to Wi-Fi:", ssid)
+            wifi.radio.connect(ssid, password or "", timeout=10)
+            return True
+        except Exception as e:
+            print("Wi-Fi failed:", ssid, e)
+    return False
+
+wifi_connect()  # if this fails the animations still run; the main loop retries
+ip = current_ip()
+print("IP:", ip)
 
 pool = socketpool.SocketPool(wifi.radio)
 server = Server(pool, debug=False)
+server_up = False
 
-# === STATE ===
-current_mode = "space"
-brightness = 10
+def start_server():
+    """(Re)start the web server on the current IP. Runs at boot and whenever
+    the IP changes after a Wi-Fi reconnect."""
+    global server_up
+    if server_up:
+        try:
+            server.stop()
+        except Exception:
+            pass
+    server_up = False
+    if not ip:
+        return
+    try:
+        server.start(ip, 80)
+        server_up = True
+        print("Server running at http://{}".format(ip))
+    except Exception as e:
+        print("Server start failed:", e)
+
+# === LOCAL TIME ===
+# The RTC holds UTC from NTP; local_time() adds the zone offset and US daylight
+# saving, so the clock stays right year-round with no code edits.
+TZ_OFFSET_S = int(os.getenv("TZ_OFFSET", -5)) * 3600
+US_DST = str(os.getenv("TZ_US_DST", 1)).lower() not in ("0", "false", "no")
+NTP_RESYNC_MS = 6 * 3600 * 1000  # re-sync so the RTC never drifts far
+NTP_RETRY_MS = 60 * 1000
+
+ntp = adafruit_ntp.NTP(pool, socket_timeout=3) if adafruit_ntp else None
+clock_synced = False
+
+def _first_sunday(year, month):
+    """Epoch seconds of 00:00 UTC on the first Sunday of a month."""
+    t = time.mktime(time.struct_time((year, month, 1, 0, 0, 0, 0, 0, -1)))
+    return t + ((6 - time.localtime(t).tm_wday) % 7) * 86400
+
+def local_time():
+    utc = time.time()
+    offset = TZ_OFFSET_S
+    if US_DST:
+        year = time.localtime(utc).tm_year
+        # 2:00 local on the 2nd Sunday of March until 2:00 on the 1st Sunday of November
+        start = _first_sunday(year, 3) + 7 * 86400 + 2 * 3600 - TZ_OFFSET_S
+        end = _first_sunday(year, 11) + 2 * 3600 - TZ_OFFSET_S - 3600
+        if start <= utc < end:
+            offset += 3600
+    return time.localtime(utc + offset)
+
+def sync_clock():
+    """Set the RTC to UTC from NTP. Returns True on success."""
+    global clock_synced
+    try:
+        rtc.RTC().datetime = ntp.datetime
+        clock_synced = True
+        t = local_time()
+        print("Clock synced, local time {:d}:{:02d}".format(t.tm_hour, t.tm_min))
+        return True
+    except Exception as e:
+        print("NTP sync failed:", e)
+        return False
+
+# === SAVED SETTINGS ===
+# Mode and brightness survive reboots in non-volatile memory:
+# nvm[0] = marker, nvm[1] = mode index, nvm[2] = brightness (1-10)
+MODES = ["space", "rain", "peru"]
+NVM_MARKER = 0xA7
+DEFAULT_BRIGHTNESS = 5
+
+def load_settings():
+    try:
+        nvm = microcontroller.nvm
+        if nvm[0] == NVM_MARKER and nvm[1] < len(MODES) and 1 <= nvm[2] <= 10:
+            return MODES[nvm[1]], nvm[2]
+    except Exception:
+        pass
+    return "space", DEFAULT_BRIGHTNESS
+
+def save_settings():
+    data = bytes((NVM_MARKER, MODES.index(current_mode), brightness))
+    try:
+        if bytes(microcontroller.nvm[0:3]) != data:
+            microcontroller.nvm[0:3] = data
+    except Exception as e:
+        print("Settings save failed:", e)
+
+current_mode, brightness = load_settings()
+settings_changed_ms = None  # saved a few seconds after the last change
+
+def settings_changed():
+    global settings_changed_ms
+    settings_changed_ms = ms()
 
 # === WEB PAGE ===
 HTML = """<!DOCTYPE html>
@@ -88,58 +214,52 @@ box-shadow:0 0 20px rgba(255,215,0,0.3)}
 <button class="btn peru PERU_ACTIVE" onclick="location.href='/mode/peru'">Mi Peru</button>
 <div class="bright">
 <label>Brightness</label>
-<input type="range" min="1" max="10" value="BRIGHT_VAL" oninput="document.getElementById('bv').textContent=this.value*10+'%';fetch('/bright/'+this.value)">
-<span class="bval" id="bv">BRIGHT_PCT%</span>
+<input type="range" min="1" max="10" value="BRIGHT_VAL" oninput="document.getElementById('bv').textContent=this.value;fetch('/bright/'+this.value)">
+<span class="bval" id="bv">BRIGHT_VAL</span>
 </div>
 <p class="ip">IP_ADDR</p>
 </body>
 </html>"""
 
 def serve_page(mode):
-    page = HTML.replace("IP_ADDR", ip)
+    page = HTML.replace("IP_ADDR", ip or "offline")
     page = page.replace("SPACE_ACTIVE", "active" if mode == "space" else "")
     page = page.replace("RAIN_ACTIVE", "active" if mode == "rain" else "")
     page = page.replace("PERU_ACTIVE", "active" if mode == "peru" else "")
     page = page.replace("BRIGHT_VAL", str(brightness))
-    page = page.replace("BRIGHT_PCT", str(brightness * 10))
     return page
 
 @server.route("/")
 def index(request: Request):
     return Response(request, serve_page(current_mode), content_type="text/html")
 
-@server.route("/mode/space")
-def mode_space(request: Request):
+@server.route("/mode/<name>")
+def mode_route(request: Request, name: str):
     global current_mode
-    current_mode = "space"
-    return Response(request, serve_page("space"), content_type="text/html")
-
-@server.route("/mode/rain")
-def mode_rain(request: Request):
-    global current_mode
-    current_mode = "rain"
-    return Response(request, serve_page("rain"), content_type="text/html")
-
-@server.route("/mode/peru")
-def mode_peru(request: Request):
-    global current_mode
-    current_mode = "peru"
-    return Response(request, serve_page("peru"), content_type="text/html")
+    if name in MODES and name != current_mode:
+        current_mode = name
+        settings_changed()
+    # Redirect home so refreshing the page doesn't re-send the mode change
+    return Redirect(request, "/")
 
 @server.route("/bright/<level>")
-def set_brightness(request: Request, level: str):
-    global brightness
+def bright_route(request: Request, level: str):
     try:
-        b = int(level)
-        if 1 <= b <= 10:
-            brightness = b
-            display.brightness = b / 10.0
+        set_brightness(int(level))
     except ValueError:
         pass
     return Response(request, "", content_type="text/plain")
 
-server.start(ip, 80)
-print("Server running at http://{}".format(ip))
+@server.route("/frame")
+def frame_route(request: Request):
+    """What the panel is showing right now: the raw 64x32 RGB565 framebuffer
+    (little-endian). tools/snap.py turns it into an image."""
+    try:
+        return Response(request, bytes(memoryview(matrix)),
+                        content_type="application/octet-stream")
+    except Exception as e:
+        return Response(request, "frame capture failed: {}".format(e),
+                        content_type="text/plain", status=(500, "Internal Server Error"))
 
 # ======================================================================
 # HELPERS
@@ -155,6 +275,69 @@ def clamp(val):
     if val <= 0:
         return 0
     return max(1, int(val))
+
+# --- Brightness ---
+# display.brightness can't dim an RGB matrix: any value above 0 is full on.
+# So dimming scales every palette color instead. Palettes are registered with
+# track(); animated colors are written through setc() so they're dimmed too.
+#
+# Percent of full LED drive for each slider step 1-10. LEDs look far brighter
+# than their numbers at low drive, so the low end steps in small increments,
+# each far enough apart to land on a different RGB565 level (steps of ~3%).
+BRIGHT_PCT = (0, 3, 7, 10, 14, 19, 26, 35, 50, 70, 100)
+
+def _dim(v, pct):
+    if v == 0:
+        return 0
+    d = v * pct // 100
+    # The framebuffer is RGB565, so red and blue drop their low 3 bits: 8 is the
+    # dimmest level every channel can show. Keep colors meant to be seen
+    # (>= 0x28) at that floor so sprites never vanish; faint background tones
+    # are allowed to fade out.
+    if d < 8 and v >= 0x28:
+        return 8
+    return d
+
+def scale(c):
+    """Apply the brightness setting to a packed 0xRRGGBB color."""
+    pct = BRIGHT_PCT[brightness]
+    if pct >= 100:
+        return c
+    return ((_dim((c >> 16) & 0xFF, pct) << 16)
+            | (_dim((c >> 8) & 0xFF, pct) << 8)
+            | _dim(c & 0xFF, pct))
+
+_pal_base = {}    # id(palette) -> (palette, [full-brightness colors])
+_label_base = {}  # id(label) -> (label, full-brightness color)
+
+def track(*palettes):
+    """Register palettes so brightness changes reach them."""
+    for p in palettes:
+        _pal_base[id(p)] = (p, [p[i] for i in range(len(p))])
+
+def setc(pal, i, c):
+    """Set a tracked palette color (given at full brightness)."""
+    _pal_base[id(pal)][1][i] = c
+    pal[i] = scale(c)
+
+def label_color(label, c):
+    """Set a label color (given at full brightness)."""
+    _label_base[id(label)] = (label, c)
+    label.color = scale(c)
+
+def apply_brightness():
+    for p, base in _pal_base.values():
+        for i, c in enumerate(base):
+            p[i] = scale(c)
+    for label, c in _label_base.values():
+        label.color = scale(c)
+
+def set_brightness(level):
+    global brightness
+    if 1 <= level <= 10 and level != brightness:
+        brightness = level
+        apply_brightness()
+        settings_changed()
 
 # ======================================================================
 # SPACE ANIMATION — 5-MINUTE MESMERIZING CYCLE
@@ -280,6 +463,7 @@ shoot_grid = displayio.TileGrid(shoot_bmp, pixel_shader=shoot_pal)
 space_group.append(shoot_grid)
 
 txt = Label(terminalio.FONT, text="", color=0x4488FF)
+label_color(txt, 0x4488FF)
 txt.y=28; txt.x=W+10
 space_group.append(txt)
 
@@ -309,10 +493,6 @@ PERU_CYCLE = 300.0
 PERU_PT = [0, 20, 55, 110, 165, 220, 260]  # phase start times (compressed, less dead time)
 
 # SILHOUETTE ART DESIGN: bright things on BLACK = maximum LED impact
-PERU_SKY = [
-    (0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0),
-    (0, 0, 0), (0, 0, 0), (0, 0, 0),
-]
 
 # Mountain silhouette colors — COOL tones when sun is up (contrast with orange sun)
 # shadow=always BLACK, body=silhouette color, highlight=bright edge
@@ -545,6 +725,10 @@ _baby_pixels = [
     (0,2,1),(1,2,2),(2,2,1),(3,2,1),  # blanket pixel at (1,2)
     (1,3,3),(3,3,3),
 ]
+# One shared bitmap; each baby gets its own palette
+baby_bmp = displayio.Bitmap(BW, BH, 4)
+for px,py,pc in _baby_pixels:
+    baby_bmp[px, py] = pc
 
 # Baby 1 — boy (dad's red/gold blanket)
 b1_pal = displayio.Palette(4)
@@ -552,10 +736,7 @@ b1_pal[0] = 0x000000; b1_pal.make_transparent(0)
 b1_pal[1] = 0xFFEEDD  # cream
 b1_pal[2] = 0xFF2200  # dad's red
 b1_pal[3] = 0x604020  # hooves
-baby1_bmp = displayio.Bitmap(BW, BH, 4)
-for px,py,pc in _baby_pixels:
-    baby1_bmp[px, py] = pc
-baby1_tg = displayio.TileGrid(baby1_bmp, pixel_shader=b1_pal, x=W+10, y=H+10)
+baby1_tg = displayio.TileGrid(baby_bmp, pixel_shader=b1_pal, x=W+10, y=H+10)
 peru_group.append(baby1_tg)
 
 # Baby 2 — girl (mom's pink/cyan blanket)
@@ -564,10 +745,7 @@ b2_pal[0] = 0x000000; b2_pal.make_transparent(0)
 b2_pal[1] = 0xFFEEDD  # cream
 b2_pal[2] = 0xFF00CC  # mom's pink
 b2_pal[3] = 0x604020  # hooves
-baby2_bmp = displayio.Bitmap(BW, BH, 4)
-for px,py,pc in _baby_pixels:
-    baby2_bmp[px, py] = pc
-baby2_tg = displayio.TileGrid(baby2_bmp, pixel_shader=b2_pal, x=W+10, y=H+10)
+baby2_tg = displayio.TileGrid(baby_bmp, pixel_shader=b2_pal, x=W+10, y=H+10)
 peru_group.append(baby2_tg)
 
 # Baby 3 — boy (dad's red/gold blanket)
@@ -576,10 +754,7 @@ b3_pal[0] = 0x000000; b3_pal.make_transparent(0)
 b3_pal[1] = 0xFFEEDD  # cream
 b3_pal[2] = 0xFFCC00  # dad's gold
 b3_pal[3] = 0x604020  # hooves
-baby3_bmp = displayio.Bitmap(BW, BH, 4)
-for px,py,pc in _baby_pixels:
-    baby3_bmp[px, py] = pc
-baby3_tg = displayio.TileGrid(baby3_bmp, pixel_shader=b3_pal, x=W+10, y=H+10)
+baby3_tg = displayio.TileGrid(baby_bmp, pixel_shader=b3_pal, x=W+10, y=H+10)
 peru_group.append(baby3_tg)
 
 BABY_Y = H - BH - 1
@@ -607,6 +782,11 @@ for px,py in [(5,3),(6,3),(5,4),(6,4)]:
 # Flag stays in upper left corner, always visible
 flag_tg = displayio.TileGrid(flag_bmp, pixel_shader=flag_pal, x=1, y=1)
 peru_group.append(flag_tg)
+
+# --- Clock in upper right (local time; blank until NTP syncs) ---
+peru_clock = Label(terminalio.FONT, text="", color=0x888888, x=34, y=4)
+label_color(peru_clock, 0x888888)
+peru_group.append(peru_clock)
 
 # --- Tiny heart (5x4, appears above llamas when they meet) ---
 th_pal = displayio.Palette(2)
@@ -652,15 +832,35 @@ for _ in range(NUM_DROPS):
         'speed':random.randint(1,3),'length':random.randint(4,14),'tick':0})
 
 # ======================================================================
+# BRIGHTNESS — register every palette and label so dimming reaches them
+# ======================================================================
+track(bg_pal, far_pal, mid_pal, near_pal, rpal, tpal, shoot_pal, planet_pal,
+      p_pal, p_star_pal, snow_pal, sun_pal, ll_pal, cd_pal, ll2_pal,
+      b1_pal, b2_pal, b3_pal, flag_pal, th_pal, rain_pal)
+
+# ======================================================================
 # ANIMATION STATE
 # ======================================================================
+# Logic runs on a fixed tick, so animation speed doesn't depend on how long a
+# frame takes to compute (Matrix Rain and web requests used to slow everything
+# down). Per-tick motion is multiplied by `ticks`; "every N frames" work uses
+# every(N), which also counts ticks that were skipped.
+TICK_MS = 40         # 25 logic ticks per second. Raise to slow everything down.
+MAX_STALL_MS = 200   # after a long stall (Wi-Fi reconnect) don't jump ahead
+frame = 0            # logic tick counter
+prev_frame = 0
+tick_acc_ms = 0
+
+def every(n):
+    """Number of n-tick boundaries crossed this loop (usually 0 or 1)."""
+    return frame // n - prev_frame // n
+
 far_s = mid_s = near_s = 0.0
 t_frame = 0
 txt_x = float(W)
 txt_on = False
 txt_t = 0.0
 txt_i = 0
-frame = 0
 prev_mode = ""
 
 # Buttons
@@ -668,57 +868,124 @@ btn_up = digitalio.DigitalInOut(board.BUTTON_UP)
 btn_up.switch_to_input(pull=digitalio.Pull.UP)
 btn_down = digitalio.DigitalInOut(board.BUTTON_DOWN)
 btn_down.switch_to_input(pull=digitalio.Pull.UP)
-MODES = ["space", "rain", "peru"]
 btn_last = True
 btn_last2 = True
 
 # Space state
 shoots = []
 MAX_SHOOTS = 3
+SHOOT_TAIL = (1, 1, 2, 2, 3, 3)
 planet_shown = False
 
 # Peru state
 condor_shown = False
 # Llama love story — lonely goatherd style
-# 0=idle, 1=llama1 enters alone, 2=lonely pause, 3=llama2 enters,
+# 0=waiting, 1=llama1 enters alone, 2=lonely pause, 3=llama2 enters,
 # 4=approaching, 5=meeting, 6=hearts float up, 7=nuzzle pause,
-# 8=leave together, 9=offscreen pause, 10=family returns with baby
+# 8=leave together, 9=offscreen pause, 10=family returns with babies
 llama_phase = 0
-llama_timer = 0.0
+llama_timer = 0  # ms
 llama_meet_x = 30
+LLAMA_Y = H - LLH - 1
+LLAMA2_Y = H - LL2H - 1
+HIDE = H + 10
+STORY_SPRITES = (llama_tg, llama2_tg, heart_tg, baby1_tg, baby2_tg, baby3_tg)
+
+def reset_llamas():
+    """Hide the story sprites and start the story over. Runs on entering Peru
+    and after each telling, so the story loops without being cut off."""
+    global llama_phase, llama_timer
+    llama_phase = 0
+    llama_timer = ms()
+    for tg in STORY_SPRITES:
+        tg.x = W + 10
+        tg.y = HIDE
 
 # IP display at startup
-ip_label = Label(terminalio.FONT, text="http://" + ip, color=0x33AA66)
+ip_label = Label(terminalio.FONT, text="http://" + ip if ip else "no wifi", color=0x33AA66)
+label_color(ip_label, 0x33AA66)
 ip_label.x = W; ip_label.y = 16
 ip_scroll_x = float(W)
 
-cycle_start = time.monotonic()
-last = cycle_start
-start_time = cycle_start
+apply_brightness()
+
+# Network housekeeping
+NET_CHECK_MS = 30 * 1000
+net_wait_ms = NET_CHECK_MS  # backs off while Wi-Fi is down so retries don't stall the animation
+poll_errors = 0
+start_server()
+
+start_ms = ms()
+cycle_start_ms = start_ms
+last_ms = start_ms
+next_net_ms = start_ms + NET_CHECK_MS
+next_ntp_ms = start_ms  # sync right away
+
+def cycle_time(period_s):
+    """Seconds into the current animation cycle, as a small precise float."""
+    return ((now_ms - cycle_start_ms) % int(period_s * 1000)) / 1000.0
 
 # ======================================================================
 # MAIN LOOP
 # ======================================================================
 while True:
-    now = time.monotonic()
-    dt = now - last
-    last = now
-    frame += 1
+    now_ms = ms()
 
-    try:
-        server.poll()
-    except Exception:
-        pass
+    # --- Network: web requests, Wi-Fi recovery, clock sync ---
+    if server_up:
+        try:
+            server.poll()
+            poll_errors = 0
+        except Exception as e:
+            poll_errors += 1
+            if poll_errors >= 20:
+                print("Web server keeps failing, restarting:", e)
+                poll_errors = 0
+                start_server()
 
-    # Button input
+    if now_ms >= next_net_ms:
+        if not current_ip():
+            print("Wi-Fi down, reconnecting...")
+            wifi_connect()
+        new_ip = current_ip()
+        net_wait_ms = NET_CHECK_MS if new_ip else min(net_wait_ms * 2, 5 * 60 * 1000)
+        if new_ip != ip:
+            ip = new_ip
+            print("IP is now", ip)
+            start_server()
+        now_ms = ms()  # reconnecting can block for several seconds
+        next_net_ms = now_ms + net_wait_ms
+
+    if ntp and ip and now_ms >= next_ntp_ms:
+        next_ntp_ms = ms() + (NTP_RESYNC_MS if sync_clock() else NTP_RETRY_MS)
+
+    if settings_changed_ms is not None and now_ms - settings_changed_ms > 3000:
+        save_settings()
+        settings_changed_ms = None
+
+    # --- Advance the logic clock; animate only when a tick is due ---
+    tick_acc_ms += min(now_ms - last_ms, MAX_STALL_MS)
+    last_ms = now_ms
+    ticks = tick_acc_ms // TICK_MS
+    if not ticks:
+        time.sleep(0.005)
+        continue
+    tick_acc_ms -= ticks * TICK_MS
+    prev_frame = frame
+    frame += ticks
+    dt = ticks * TICK_MS / 1000.0
+    # Clock for sin() effects. Wraps hourly so the float keeps ms precision.
+    now = (now_ms % 3_600_000) / 1000.0
+
+    # Button input (read once per tick, which also debounces)
     btn_now = btn_up.value
     btn_now2 = btn_down.value
     if not btn_now and btn_last:
-        mi = MODES.index(current_mode)
-        current_mode = MODES[(mi + 1) % len(MODES)]
+        current_mode = MODES[(MODES.index(current_mode) + 1) % len(MODES)]
+        settings_changed()
     if not btn_now2 and btn_last2:
-        mi = MODES.index(current_mode)
-        current_mode = MODES[(mi - 1) % len(MODES)]
+        current_mode = MODES[(MODES.index(current_mode) - 1) % len(MODES)]
+        settings_changed()
     btn_last = btn_now
     btn_last2 = btn_now2
 
@@ -730,16 +997,18 @@ while True:
             display.root_group = rain_group
         elif current_mode == "peru":
             display.root_group = peru_group
-            cycle_start = now  # reset cycle so llamas start immediately
-            llama_phase = 0
+            cycle_start_ms = now_ms  # start the day and the story from the top
+            reset_llamas()
+            condor_shown = False
+            condor_tg.x = W + 20; condor_tg.y = -10
         prev_mode = current_mode
-        if current_mode == "space" and (now - start_time) < 15:
+        if current_mode == "space" and now_ms - start_ms < 15000:
             if ip_label not in space_group:
                 space_group.append(ip_label)
 
     # Scroll IP label
     if ip_label in space_group:
-        ip_scroll_x -= 0.5
+        ip_scroll_x -= 0.5 * ticks
         ip_label.x = int(ip_scroll_x)
         if ip_scroll_x < -(len(ip_label.text)*6+10):
             space_group.remove(ip_label)
@@ -748,7 +1017,7 @@ while True:
     # SPACE ANIMATION
     # ==================================================================
     if current_mode == "space":
-        cycle_t = (now - cycle_start) % CYCLE
+        cycle_t = cycle_time(CYCLE)
         phase = 0
         for i in range(len(PHASE_T)-1, -1, -1):
             if cycle_t >= PHASE_T[i]:
@@ -760,7 +1029,7 @@ while True:
         p_t = (cycle_t - p_start) / (p_end - p_start)
         next_phase = (phase+1) % len(PHASE_T)
 
-        if frame % 3 == 0:
+        if every(3):
             breath = math.sin(now*0.35)*0.25+0.75
             breath2 = math.sin(now*0.2+1.5)*0.2+0.8
             for ci in range(3):
@@ -769,28 +1038,27 @@ while True:
                 c = lerp_c(c_now, c_next, p_t)
                 b = breath if ci != 1 else breath2
                 c = (clamp(int(c[0]*b)), clamp(int(c[1]*b)), clamp(int(c[2]*b)))
-                bg_pal[ci+1] = rgb_pack(c)
+                setc(bg_pal, ci+1, rgb_pack(c))
 
-        if frame % 5 == 0:
+        if every(5):
             bri = STAR_BRI[phase]+(STAR_BRI[next_phase]-STAR_BRI[phase])*p_t
             tw_far = math.sin(now*1.2)*0.12+0.88
             tw_mid = math.sin(now*1.7+1.0)*0.1+0.9
             tw_near = math.sin(now*0.8+2.0)*0.08+0.92
             for i,base_c in enumerate(FAR_BASE):
                 m = bri*tw_far
-                far_pal[i+1]=rgb_pack((clamp(int(base_c[0]*m)),clamp(int(base_c[1]*m)),clamp(int(base_c[2]*m))))
+                setc(far_pal, i+1, rgb_pack((clamp(int(base_c[0]*m)),clamp(int(base_c[1]*m)),clamp(int(base_c[2]*m)))))
             for i,base_c in enumerate(MID_BASE):
                 m = bri*tw_mid
-                mid_pal[i+1]=rgb_pack((clamp(int(base_c[0]*m)),clamp(int(base_c[1]*m)),clamp(int(base_c[2]*m))))
+                setc(mid_pal, i+1, rgb_pack((clamp(int(base_c[0]*m)),clamp(int(base_c[1]*m)),clamp(int(base_c[2]*m)))))
             for i,base_c in enumerate(NEAR_BASE):
                 m = bri*tw_near
-                near_pal[i+1]=rgb_pack((clamp(min(255,int(base_c[0]*m))),clamp(min(255,int(base_c[1]*m))),clamp(min(255,int(base_c[2]*m)))))
+                setc(near_pal, i+1, rgb_pack((clamp(min(255,int(base_c[0]*m))),clamp(min(255,int(base_c[1]*m))),clamp(min(255,int(base_c[2]*m))))))
 
         spd = STAR_SPD[phase]+(STAR_SPD[next_phase]-STAR_SPD[phase])*p_t
-        far_s += 0.25*spd; mid_s += 0.6*spd; near_s += 1.3*spd
-        if far_s >= W: far_s -= W
-        if mid_s >= W: mid_s -= W
-        if near_s >= W: near_s -= W
+        far_s = (far_s + 0.25*spd*ticks) % W
+        mid_s = (mid_s + 0.6*spd*ticks) % W
+        near_s = (near_s + 1.3*spd*ticks) % W
         far_grid.x = -int(far_s); mid_grid.x = -int(mid_s); near_grid.x = -int(near_s)
 
         if cycle_t < 50: rx=-20; ry=14
@@ -807,7 +1075,7 @@ while True:
         rocket_tg.x=int(rx); rocket_tg.y=int(ry)
         thrust_tg.x=int(rx)-6; thrust_tg.y=int(ry)
 
-        if frame % 5 == 0:
+        if every(5):
             t_frame = 1-t_frame
             thrust_tg.bitmap = t_bmp_b if t_frame else t_bmp_a
 
@@ -815,22 +1083,21 @@ while True:
             for sx,sy in s[2]: shoot_bmp[sx,sy]=0
         new_shoots=[]
         for s in shoots:
-            s[0]-=2.0; s[1]+=0.8; s[2]=[]
+            s[0]-=2.0*ticks; s[1]+=0.8*ticks; s[2]=[]
             ix,iy=int(s[0]),int(s[1])
-            tc=[1,1,2,2,3,3]
             for t in range(6):
                 px=ix+t; py=iy-int(t*0.4)
                 if 0<=px<W and 0<=py<H:
-                    shoot_bmp[px,py]=tc[t]; s[2].append((px,py))
+                    shoot_bmp[px,py]=SHOOT_TAIL[t]; s[2].append((px,py))
             if ix>-10 and iy<H+5: new_shoots.append(s)
         shoots=new_shoots
-        if len(shoots)<MAX_SHOOTS and random.random()<SHOOT_CH[phase]:
+        if len(shoots)<MAX_SHOOTS and random.random()<SHOOT_CH[phase]*ticks:
             shoots.append([float(W-1+random.randint(0,10)),float(random.randint(0,H//2)),[]])
 
         if 115<cycle_t<165 and not planet_shown:
             planet_tg.x=W; planet_tg.y=random.randint(2,H-9); planet_shown=True
         if planet_shown:
-            if frame%6==0: planet_tg.x-=1
+            planet_tg.x -= every(6)
             if planet_tg.x<-PW: planet_shown=False; planet_tg.x=W+20
         if cycle_t<10: planet_shown=False
 
@@ -838,16 +1105,16 @@ while True:
         msgs=PHASE_MSG[phase]; interval=TEXT_INT[phase]
         if not txt_on and txt_t>=interval and msgs:
             txt_on=True; txt_t=0.0; txt_x=float(W)
-            txt.text=msgs[txt_i%len(msgs)]; txt.color=TEXT_COL[phase]; txt_i+=1
+            txt.text=msgs[txt_i%len(msgs)]; label_color(txt, TEXT_COL[phase]); txt_i+=1
         if txt_on:
-            txt_x-=0.5; txt.x=int(txt_x)
+            txt_x-=0.5*ticks; txt.x=int(txt_x)
             if txt_x<-(len(txt.text)*6+10): txt_on=False; txt_t=0.0; txt.x=W+10
 
     # ==================================================================
     # PERU ANIMATION — a day in the Andes
     # ==================================================================
     elif current_mode == "peru":
-        cycle_t = (now - cycle_start) % PERU_CYCLE
+        cycle_t = cycle_time(PERU_CYCLE)
         pp = 0
         for i in range(len(PERU_PT)-1, -1, -1):
             if cycle_t >= PERU_PT[i]:
@@ -859,20 +1126,27 @@ while True:
         pp_t = (cycle_t - pp_start) / (pp_end - pp_start)
         pp_next = (pp+1) % len(PERU_PT)
 
+        # --- Clock (local time, shown once NTP has synced) ---
+        if clock_synced and every(25):
+            t = local_time()
+            s = "{:d}:{:02d}".format(t.tm_hour % 12 or 12, t.tm_min)
+            if s != peru_clock.text:
+                peru_clock.text = s
+
         # --- Animate mountain palette (SILHOUETTE on BLACK) ---
-        if frame % 3 == 0:
+        if every(3):
             # Mountain colors (shadow=idx1 always BLACK, body=idx2, highlight=idx3)
             for ci in range(3):
                 mc = lerp_c(PERU_MTN[pp][ci], PERU_MTN[pp_next][ci], pp_t)
-                p_pal[ci+1] = rgb_pack(mc)
+                setc(p_pal, ci+1, rgb_pack(mc))
 
             # Snow — always bright white, single pixels at peaks
             sc = lerp_c(PERU_SNOW[pp], PERU_SNOW[pp_next], pp_t)
-            p_pal[4] = rgb_pack(sc)
+            setc(p_pal, 4, rgb_pack(sc))
 
             # Valley floor — single green line at bottom
             gc = lerp_c(PERU_GREEN[pp], PERU_GREEN[pp_next], pp_t)
-            p_pal[5] = rgb_pack(gc)
+            setc(p_pal, 5, rgb_pack(gc))
 
         # --- Stars (visible at night, fade during day) ---
         star_bri = 0.0
@@ -881,40 +1155,39 @@ while True:
         elif pp == 5: star_bri = pp_t * 0.2  # sunset stars appear
         elif pp == 1: star_bri = max(0, 0.2 - pp_t * 0.2)
 
-        if frame % 5 == 0:
+        if every(5):
             tw = math.sin(now * 1.5) * 0.15 + 0.85
             sb = star_bri * tw
-            p_star_pal[1] = rgb_pack((clamp(int(255*sb)), clamp(int(255*sb)), clamp(int(255*sb))))
-            p_star_pal[2] = rgb_pack((clamp(int(170*sb)), clamp(int(170*sb)), clamp(int(136*sb))))
+            setc(p_star_pal, 1, rgb_pack((clamp(int(255*sb)), clamp(int(255*sb)), clamp(int(255*sb)))))
+            setc(p_star_pal, 2, rgb_pack((clamp(int(170*sb)), clamp(int(170*sb)), clamp(int(136*sb)))))
 
         # --- Falling snow ---
-        if frame % 2 == 0:
-            for flake in snow_flakes:
-                # Clear old position
-                ox, oy = int(flake[0]), int(flake[1])
-                if 0 <= ox < W and 0 <= oy < H:
-                    snow_bmp[ox, oy] = 0
-                # Move
-                flake[1] += flake[2] * dt * 8
-                flake[0] += flake[3] + math.sin(now * 2 + flake[0]) * 0.15
-                # Wrap
-                if flake[1] > H:
-                    flake[1] = -1.0
-                    flake[0] = random.randint(0, W-1)
-                if flake[0] < 0: flake[0] = W - 1
-                if flake[0] >= W: flake[0] = 0
-                # Draw new position
-                nx, ny = int(flake[0]), int(flake[1])
-                if 0 <= nx < W and 0 <= ny < H:
-                    snow_bmp[nx, ny] = 1
+        for flake in snow_flakes:
+            # Clear old position
+            ox, oy = int(flake[0]), int(flake[1])
+            if 0 <= ox < W and 0 <= oy < H:
+                snow_bmp[ox, oy] = 0
+            # Move (about 1.2-4 px/s down, gentle sideways sway)
+            flake[1] += flake[2] * dt * 4
+            flake[0] += (flake[3] + math.sin(now * 2 + flake[0]) * 0.15) * ticks / 2
+            # Wrap
+            if flake[1] > H:
+                flake[1] = -1.0
+                flake[0] = random.randint(0, W-1)
+            if flake[0] < 0: flake[0] = W - 1
+            if flake[0] >= W: flake[0] = 0
+            # Draw new position
+            nx, ny = int(flake[0]), int(flake[1])
+            if 0 <= nx < W and 0 <= ny < H:
+                snow_bmp[nx, ny] = 1
+        if every(2):
             # Snow brightness — brighter in cold phases (night, dawn, sunset)
-            snow_alpha = 0.0
             if pp in (0, 6): snow_alpha = 1.0
             elif pp in (1, 5): snow_alpha = 0.6
             elif pp in (2, 4): snow_alpha = 0.3
             else: snow_alpha = 0.1
             sv = clamp(int(255 * snow_alpha))
-            snow_pal[1] = rgb_pack((sv, sv, sv))
+            setc(snow_pal, 1, rgb_pack((sv, sv, sv)))
 
         # --- Sun arc (fast rise, slow cruise, fast set) ---
         if 3 < cycle_t < 9:
@@ -937,107 +1210,85 @@ while True:
         else:
             sun_tg.y = H + 5
 
-
-        # --- Llama love story — lonely goatherd style (~60-200s) ---
-        LLAMA_Y = H - LLH - 1
-        LLAMA2_Y = H - LL2H - 1
-        HIDE = H + 10
-
-        if cycle_t < 3:
-            llama_phase = 0
-            llama_tg.x = W + 10; llama_tg.y = HIDE
-            llama2_tg.x = -20; llama2_tg.y = HIDE
-            heart_tg.x = W + 10; heart_tg.y = HIDE
-            baby1_tg.x = W + 10; baby1_tg.y = HIDE
-            baby2_tg.x = W + 10; baby2_tg.y = HIDE
-            baby3_tg.x = W + 10; baby3_tg.y = HIDE
-
-        # Phase 0 → 1: Lonely llama enters from right
-        # Triggers at start of cycle and again after story ends
-        if cycle_t > 5 and llama_phase == 0:
+        # --- Llama love story — lonely goatherd style (loops, ~50s each) ---
+        # Phase 0 -> 1: after a short pause the lonely llama enters from the right
+        if llama_phase == 0 and now_ms - llama_timer > 3000:
             llama_phase = 1
             llama_tg.x = W + 5; llama_tg.y = LLAMA_Y
-            llama_timer = now
+            llama_timer = now_ms
 
         # Phase 1: Lonely llama walks to center-right, stops
         if llama_phase == 1:
-            if frame % 3 == 0 and llama_tg.x > 38:
-                llama_tg.x -= 1
+            llama_tg.x = max(38, llama_tg.x - every(3))
             if llama_tg.x <= 38:
                 llama_phase = 2
-                llama_timer = now
+                llama_timer = now_ms
 
         # Phase 2: Lonely pause — llama stands alone, looking
-        if llama_phase == 2:
-            if now - llama_timer > 5.0:
-                llama_phase = 3
-                llama_timer = now
-                llama2_tg.x = -LL2W - 5; llama2_tg.y = LLAMA2_Y
+        if llama_phase == 2 and now_ms - llama_timer > 5000:
+            llama_phase = 3
+            llama_timer = now_ms
+            llama2_tg.x = -LL2W - 5; llama2_tg.y = LLAMA2_Y
+            llama2_tg.flip_x = False  # face right (head on right = default)
 
         # Phase 3: Second llama appears from left, walks toward first
         if llama_phase == 3:
-            llama2_tg.flip_x = False  # face right (head on right = default)
-            if frame % 4 == 0 and llama2_tg.x < llama_meet_x - LL2W - 2:
-                llama2_tg.x += 1
-            if llama2_tg.x >= llama_meet_x - LL2W - 2:
+            stop_x = llama_meet_x - LL2W - 2
+            llama2_tg.x = min(stop_x, llama2_tg.x + every(4))
+            if llama2_tg.x >= stop_x:
                 llama_phase = 4
-                llama_timer = now
+                llama_timer = now_ms
 
         # Phase 4: First llama walks toward second
         if llama_phase == 4:
-            if frame % 3 == 0 and llama_tg.x > llama_meet_x + 2:
-                llama_tg.x -= 1
+            llama_tg.x = max(llama_meet_x + 2, llama_tg.x - every(3))
             if llama_tg.x <= llama_meet_x + 2:
                 llama_phase = 5
-                llama_timer = now
+                llama_timer = now_ms
 
         # Phase 5: They meet — pause face to face
-        if llama_phase == 5:
-            if now - llama_timer > 2.0:
-                llama_phase = 6
-                llama_timer = now
-                heart_tg.x = llama_meet_x - 1
-                heart_tg.y = LLAMA_Y - THH - 2
+        if llama_phase == 5 and now_ms - llama_timer > 2000:
+            llama_phase = 6
+            llama_timer = now_ms
+            heart_tg.x = llama_meet_x - 1
+            heart_tg.y = LLAMA_Y - THH - 2
 
         # Phase 6: Hearts float up — pulsing, rising
         if llama_phase == 6:
             pulse = math.sin(now * 4.0) * 0.3 + 0.7
-            th_pal[1] = (max(1, int(255 * pulse)) << 16)
-            if frame % 15 == 0:
-                heart_tg.y -= 1
-            if now - llama_timer > 5.0:
+            setc(th_pal, 1, max(1, int(255 * pulse)) << 16)
+            heart_tg.y -= every(15)
+            if now_ms - llama_timer > 5000:
                 llama_phase = 7
-                llama_timer = now
+                llama_timer = now_ms
 
         # Phase 7: Nuzzle — llamas move 1px closer, heart stays
         if llama_phase == 7:
-            if now - llama_timer < 1.0:
-                if frame % 10 == 0:
-                    if llama_tg.x > llama_meet_x:
-                        llama_tg.x -= 1
-                    if llama2_tg.x < llama_meet_x - LL2W:
-                        llama2_tg.x += 1
-            if now - llama_timer > 3.0:
+            n = every(10)
+            if n and now_ms - llama_timer < 1000:
+                llama_tg.x = max(llama_meet_x, llama_tg.x - n)
+                llama2_tg.x = min(llama_meet_x - LL2W, llama2_tg.x + n)
+            if now_ms - llama_timer > 3000:
                 llama_phase = 8
-                llama_timer = now
+                llama_timer = now_ms
                 heart_tg.x = W + 10; heart_tg.y = HIDE
 
         # Phase 8: Leave together to the left
         if llama_phase == 8:
             llama2_tg.flip_x = True  # flip to face left (walking left)
-            if frame % 3 == 0:
-                llama_tg.x -= 1
-                llama2_tg.x -= 1
+            n = every(3)
+            llama_tg.x -= n
+            llama2_tg.x -= n
             if llama_tg.x < -LLW - 5:
                 llama_phase = 9
-                llama_timer = now
+                llama_timer = now_ms
                 llama_tg.x = W + 10; llama_tg.y = HIDE
                 llama2_tg.x = W + 10; llama2_tg.y = HIDE
 
         # Phase 9: Offscreen pause — they're starting a family
-        if llama_phase == 9 and now - llama_timer > 5.0:
+        if llama_phase == 9 and now_ms - llama_timer > 5000:
             llama_phase = 10
-            llama_timer = now
+            llama_timer = now_ms
             # Family enters from right: parent1, baby1, baby2, baby3, parent2
             llama_tg.x = W + 5; llama_tg.y = LLAMA_Y
             baby1_tg.x = W + 18; baby1_tg.y = BABY_Y
@@ -1047,29 +1298,20 @@ while True:
 
         # Phase 10: Family returns — parents + 3 babies walk left
         if llama_phase == 10:
-            if frame % 2 == 0:
-                llama_tg.x -= 1
-                baby1_tg.x -= 1
-                baby2_tg.x -= 1
-                baby3_tg.x -= 1
-                llama2_tg.x -= 1
+            n = every(2)
+            for tg in (llama_tg, baby1_tg, baby2_tg, baby3_tg, llama2_tg):
+                tg.x -= n
             # Heart above the family
-            if llama_tg.x > 5 and llama_tg.x < 50:
+            if 5 < llama_tg.x < 50:
                 heart_tg.x = llama_tg.x + 2
                 heart_tg.y = LLAMA_Y - THH - 2
                 pulse = math.sin(now * 3.0) * 0.3 + 0.7
-                th_pal[1] = (max(1, int(255 * pulse)) << 16)
+                setc(th_pal, 1, max(1, int(255 * pulse)) << 16)
             else:
                 heart_tg.x = W + 10; heart_tg.y = HIDE
-            # All off screen left?
+            # All off screen left? Tell it again.
             if llama2_tg.x < -LL2W - 5:
-                llama_phase = 0
-                llama_tg.x = W + 10; llama_tg.y = HIDE
-                llama2_tg.x = -20; llama2_tg.y = HIDE
-                baby1_tg.x = W + 10; baby1_tg.y = HIDE
-                baby2_tg.x = W + 10; baby2_tg.y = HIDE
-                baby3_tg.x = W + 10; baby3_tg.y = HIDE
-                heart_tg.x = W + 10; heart_tg.y = HIDE
+                reset_llamas()
 
         # --- Condor (soars during midday ~110-170s) ---
         if 110 < cycle_t < 170 and not condor_shown:
@@ -1077,9 +1319,9 @@ while True:
             condor_tg.y = random.randint(6, 14)
             condor_shown = True
         if condor_shown:
-            if frame % 2 == 0:
-                condor_tg.x -= 1
-            condor_tg.y = condor_tg.y + (1 if frame % 40 < 20 else -1) if frame % 20 == 0 else condor_tg.y
+            condor_tg.x -= every(2)
+            if every(20):
+                condor_tg.y += 1 if frame % 40 < 20 else -1
             if condor_tg.x < -CDW:
                 condor_shown = False
                 condor_tg.x = W + 20; condor_tg.y = -10
@@ -1089,23 +1331,26 @@ while True:
     # MATRIX RAIN
     # ==================================================================
     elif current_mode == "rain":
-        if frame % 2 == 0:
-            for y in range(H):
-                for x in range(W):
-                    v = rain_bmp[x, y]
-                    if v > 0: rain_bmp[x, y] = v-1
+        # Each drop redraws its own trail and erases the pixel that fell off
+        # its tail, instead of fading all 2048 pixels every step.
+        for _ in range(every(2)):
             for d in drops:
                 d['tick'] += 1
-                if d['tick'] >= (4-d['speed']):
-                    d['tick'] = 0; d['y'] += 1
-                    if 0 <= d['y'] < H: rain_bmp[d['x'], d['y']] = 5
-                    for t in range(1, d['length']):
-                        ty = d['y']-t
-                        if 0 <= ty < H:
-                            bv = max(1, 4-(t*4//d['length']))
-                            rain_bmp[d['x'], ty] = bv
-                    if d['y']-d['length'] > H:
-                        d['x']=random.randint(0,W-1); d['y']=random.randint(-10,-1)
-                        d['speed']=random.randint(1,3); d['length']=random.randint(4,14)
+                if d['tick'] < 4 - d['speed']:
+                    continue
+                d['tick'] = 0
+                d['y'] += 1
+                x, y, length = d['x'], d['y'], d['length']
+                if 0 <= y - length < H:
+                    rain_bmp[x, y - length] = 0
+                if 0 <= y < H:
+                    rain_bmp[x, y] = 5
+                for t in range(1, length):
+                    ty = y - t
+                    if 0 <= ty < H:
+                        rain_bmp[x, ty] = max(1, 4 - (t * 4 // length))
+                if y - length > H:
+                    d['x']=random.randint(0,W-1); d['y']=random.randint(-10,-1)
+                    d['speed']=random.randint(1,3); d['length']=random.randint(4,14)
 
-    time.sleep(0.035)
+    time.sleep(0.005)

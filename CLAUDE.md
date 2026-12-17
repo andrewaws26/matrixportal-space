@@ -36,6 +36,8 @@ Multi-animation 64x32 RGB LED matrix display with Wi-Fi phone control, built on 
 
 ### Key Hardware Constraints
 - USB-C alone insufficient for full-brightness white — use external 5V supply for bright displays
+- **`display.brightness` cannot dim this panel.** On `rgbmatrix`, any value above 0 is full on. Dimming has to scale the palette colors (see Brightness below)
+- The framebuffer is RGB565: red and blue keep only 5 bits, so 8-bit values below 8 show as off
 - `bit_depth=6` consumes ~30% CPU on a single 64x32 panel. Higher depth = smoother color but slower Python
 - Each 64x32 panel: ~17 KB RAM at bit_depth=6. With doublebuffer: ~34 KB
 - All GPIO are 3.3V — MatrixPortal S3 has level shifters for HUB75 but external 5V devices need shifting
@@ -54,10 +56,22 @@ iss_tracker.py         # Standalone ISS tracker (swap in as code.py to run)
 iss_worldmap.py        # World map loader (reads map.bin)
 iss_geo.py             # Reverse geocoding (country/ocean lookup from lat/lon)
 map.bin                # 64x32 binary map data (2048 bytes, generated from real map image)
-settings.toml          # WiFi credentials — NOT in git
-settings.toml.example  # Template for settings.toml
+settings.toml          # WiFi credentials + timezone — NOT in git (repo is public)
+settings.toml.example  # Template for settings.toml (all supported keys)
+tools/sim.py           # Desktop simulator: runs code.py on stand-in CircuitPython modules
+tools/preview.py       # Render animations to PNGs / contact sheets / animated PNGs
+tools/snap.py          # Grab the live panel's framebuffer over Wi-Fi as an image
 CLAUDE.md              # This file
 ```
+
+`tools/` stays on the Mac — never copy it to CIRCUITPY. Output goes to `previews/` and `snapshots/` (git-ignored).
+
+## Seeing the display without looking at it
+
+- **Before deploying:** `python3 tools/preview.py peru` renders a contact sheet of a full 5-minute cycle as the LEDs would look (RGB565, linear-PWM brightness). Use `--at T...` for single frames, `--anim START END` for an animated PNG, `--brightness N` to check dim settings, `--utc 2026-07-04T23:30` to test the clock. Stdlib only, no Pillow needed.
+- **The live board:** `python3 tools/snap.py --host <board-ip>` (or set `MATRIX_HOST`) pulls `/frame` and renders it the same way; `--count 8 --interval 2` makes a sheet. If colors look swapped, add `--swap`.
+- The simulator is strict where CircuitPython is strict (integer sprite positions, bitmap bounds, palette values), so run a preview after every change to catch crashes before copying to the board.
+- It approximates: the font is a 5x7 stand-in for terminalio, and the LED look is a model. Verify final color choices on the panel.
 
 ### Switching between modes
 - **Animations:** `cp code.py /Volumes/CIRCUITPY/code.py`
@@ -155,11 +169,11 @@ Everything runs in a single `code.py` — CircuitPython on the MatrixPortal S3 e
 - Each animation mode has its own `displayio.Group` with layered `TileGrid` + `Bitmap` + `Palette` objects
 - Mode switching swaps `display.root_group`
 - Color changes are done via palette manipulation (not bitmap redraws) for efficiency
-- Brightness uses `display.brightness` (OE pin PWM duty cycle) for hardware-level dimming
+- **Brightness** scales every palette color (`display.brightness` is on/off only on rgbmatrix). Register new palettes in the `track(...)` call, write animated colors with `setc(pal, i, color)` and label colors with `label_color(label, color)`, always at full brightness. `BRIGHT_PCT` maps slider steps 1-10 to drive percent on a curve; visible colors (>= 0x28) never drop below 8, the dimmest RGB565 step
 
 ### Animation modes (code.py)
 1. **Space** — 5-minute cycle with 6 phases. Parallax star field (3 layers), animated nebula palette, pixel-art rocket with thrust, shooting stars, scrolling planet, phase-based text messages
-2. **Matrix Rain** — Classic green cascade. 20 rain drops with variable speed/length, palette-based fade trail
+2. **Matrix Rain** — Classic green cascade. 20 rain drops with variable speed/length; each drop redraws its own gradient trail and erases the pixel leaving its tail (no full-screen fade pass)
 3. **Peru** — Silhouette art: black sky, glowing mountain ridgelines, falling snow, sun arc, llama love story (lonely goatherd style with 11 phases — meet, heart, leave, return with 3 babies), condor, Peruvian flag in corner
 
 ### ISS Tracker (iss_tracker.py — standalone)
@@ -172,19 +186,27 @@ Everything runs in a single `code.py` — CircuitPython on the MatrixPortal S3 e
 
 ### Web control
 - `adafruit_httpserver.Server` on port 80
-- Routes: `/`, `/mode/{space,rain,peru}`, `/bright/<1-10>`
+- Routes: `/`, `/mode/<space|rain|peru>` (redirects back to `/`), `/bright/<1-10>`, `/frame` (raw RGB565 framebuffer for `tools/snap.py`)
+- Mode and brightness are saved to `microcontroller.nvm` (3 bytes) a few seconds after the last change and restored at boot
+- Wi-Fi is checked every 30 s; on loss it reconnects (backing off to 5 min while down) and restarts the server on the new IP. Boot never crashes without Wi-Fi
 - Mobile-friendly HTML served inline (no external assets)
 - IP address scrolls across the display on startup for discovery
 
 ### Input
 - Physical buttons cycle through modes (UP = next, DOWN = previous)
-- Web UI for mode selection and brightness (1-10 scale, maps to `display.brightness` 0.1-1.0)
+- Web UI for mode selection and brightness (1-10 scale, default 5)
+
+### Clock (Peru scene)
+- NTP sets the RTC to UTC at boot and every 6 h (retry every minute until it works). Needs `adafruit_ntp` in `lib/`; without it the clock stays blank
+- `local_time()` applies `TZ_OFFSET` (standard-time hours) and US daylight saving (`TZ_US_DST`), both from settings.toml
 
 ### Main loop
-- ~28 FPS target (`time.sleep(0.035)`) for animations
+- Animation logic runs on a fixed 40 ms tick (`TICK_MS`, 25/s) so speed doesn't depend on how long a frame takes. Per-tick motion is multiplied by `ticks`; "every N frames" work uses `every(N)`, which counts skipped ticks. Never use `frame % N == 0`
+- **Timing uses integer milliseconds (`ms()`), never `time.monotonic()`**: CircuitPython floats lose precision after about an hour of uptime. The only float clock is `now`, which wraps hourly for `sin()` effects
 - ~10 FPS (`time.sleep(0.1)`) for ISS tracker (network overhead, no smooth animation needed)
-- `server.poll()` handles HTTP requests each frame
+- `server.poll()` handles HTTP requests every pass (~5 ms), between ticks
 - Animation state persists across frames via module-level globals
+- The llama story loops on its own (~48 s per telling) and is no longer reset by the 5-minute day cycle
 
 ## Development Notes
 
@@ -196,4 +218,5 @@ Everything runs in a single `code.py` — CircuitPython on the MatrixPortal S3 e
 - **Palette animation is cheap, bitmap mutation is expensive** — prefer palette color changes over per-pixel bitmap writes
 - **The board has an accelerometer** (LIS3DH at I2C 0x19) that isn't currently used — available for tilt/tap interactions
 - **The NeoPixel and red LED** aren't currently used — available for status indication
-- **Fallback WiFi** is hardcoded in code.py (SpectrumSetup-15) as backup if settings.toml SSID fails
+- **Never put credentials in code**: the repo is public. A second network goes in settings.toml as `WIFI_FALLBACK_SSID` / `WIFI_FALLBACK_PASSWORD`
+- **Over-the-air editing (optional):** set `CIRCUITPY_WEB_API_PORT = 8080` and `CIRCUITPY_WEB_API_PASSWORD` in settings.toml to use CircuitPython's web editor at `http://<board-ip>:8080` while the control page keeps port 80
