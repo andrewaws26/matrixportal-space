@@ -1,2 +1,16 @@
 CIRCUITPY_WIFI_SSID = "your_wifi_ssid"
 CIRCUITPY_WIFI_PASSWORD = "your_wifi_password"
+
+# Optional second network, tried when the first one fails
+# WIFI_FALLBACK_SSID = "backup_wifi_ssid"
+# WIFI_FALLBACK_PASSWORD = "backup_wifi_password"
+
+# Clock: standard-time offset from UTC in whole hours (-5 = Eastern),
+# and whether to apply US daylight saving time (1 = yes, 0 = no)
+TZ_OFFSET = -5
+TZ_US_DST = 1
+
+# Optional: edit files over Wi-Fi with CircuitPython's built-in web editor at
+# http://<board-ip>:8080 (the animation's control page keeps port 80)
+# CIRCUITPY_WEB_API_PORT = 8080
+# CIRCUITPY_WEB_API_PASSWORD = "choose_a_password"
